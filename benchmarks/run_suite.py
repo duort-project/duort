@@ -97,6 +97,7 @@ def _make_engine_from_deployment(
     slow_rate_hz: float = 2.0,
     fast_rate_hz: float = 20.0,
     max_slice_ms: float = 2.0,
+    slow_batch_size: int = 4,
 ) -> Engine:
     return Engine(
         deployment=dep,
@@ -107,7 +108,7 @@ def _make_engine_from_deployment(
         fast_rate_hz=fast_rate_hz,
         deadline_ms=deadline_ms,
         max_slice_ms=max_slice_ms,
-        slow_batch_size=4,
+        slow_batch_size=slow_batch_size,
         auto_start=False,
     )
 
@@ -128,6 +129,8 @@ def verify_bf16_parity(
     slow_devices: Sequence[Sequence[int]],
     fast_devices: Sequence[int],
     deadline_ms: float,
+    max_slice_ms: float = 2.0,
+    slow_batch_size: int = 4,
 ) -> Tuple[Dict[str, Any], torch.Tensor]:
     """Verifies numerical parity between pure Eager reference and DuoRT BF16/FP8 Paged TSC + CUDA Graphs."""
     B = s_obs.size(0)
@@ -151,6 +154,8 @@ def verify_bf16_parity(
         slow_devices=slow_devices,
         fast_devices=fast_devices,
         deadline_ms=deadline_ms,
+        max_slice_ms=max_slice_ms,
+        slow_batch_size=slow_batch_size,
     )
 
     with eng_bf16:
@@ -290,6 +295,7 @@ def _run_traffic_point_baseline(
     fast_devices: Sequence[int],
     duration_sec: float,
     deadline_ms: float,
+    slow_batch_size: int = 4,
 ) -> Dict[str, Any]:
     act_fast = list(fast_devices[: min(num_streams, len(fast_devices))])
     fast_map = {act_fast[i]: dep.fast_shards[i] for i in range(len(act_fast))}
@@ -305,7 +311,7 @@ def _run_traffic_point_baseline(
         slow_replicas=dep.slow_replicas,
         fast_experts=fast_map,
         num_streams=num_streams,
-        slow_batch_size=4,
+        slow_batch_size=slow_batch_size,
         max_fast_batch_size=16,
         deadline_ms=deadline_ms,
         step_dt_ms=dep.step_dt_ms,
@@ -472,6 +478,7 @@ def _measure_reaction_baseline(
     slow_devices: Sequence[Sequence[int]],
     fast_devices: Sequence[int],
     deadline_ms: float,
+    slow_batch_size: int = 4,
 ) -> float:
     act_fast = list(fast_devices[: min(num_streams, len(fast_devices))])
     fast_map = {act_fast[i]: dep_base.fast_shards[i] for i in range(len(act_fast))}
@@ -486,6 +493,7 @@ def _measure_reaction_baseline(
         slow_replicas=dep_base.slow_replicas,
         fast_experts=fast_map,
         num_streams=num_streams,
+        slow_batch_size=slow_batch_size,
         deadline_ms=deadline_ms,
         step_dt_ms=dep_base.step_dt_ms,
     )
@@ -798,6 +806,7 @@ def _measure_closed_loop_baseline(
     fast_devices: Sequence[int],
     episode_sec: float = 4.0,
     deadline_ms: float = 25.0,
+    slow_batch_size: int = 4,
 ) -> Dict[str, Any]:
     """Identical 500 Hz Clocked Closed-Loop Simulation evaluated on PyTorchDualStreamBaseline."""
     dt_phys = 0.002
@@ -821,6 +830,7 @@ def _measure_closed_loop_baseline(
         slow_replicas=dep_base.slow_replicas,
         fast_experts=fast_map,
         num_streams=num_streams,
+        slow_batch_size=slow_batch_size,
         deadline_ms=deadline_ms,
         step_dt_ms=dep_base.step_dt_ms,
     )
@@ -936,6 +946,9 @@ def run_full_topology_suite(
     duration_sec: float = 4.0,
     deadline_ms: float = 25.0,
     model_kwargs: Optional[Dict[str, Any]] = None,
+    *,
+    max_slice_ms: float = 2.0,
+    slow_batch_size: int = 4,
 ) -> Dict[str, Any]:
     topo_desc = describe_topology(slow_devices, fast_devices)
     all_devs = sorted({d for pipe in slow_devices for d in pipe} | set(fast_devices))
@@ -998,6 +1011,8 @@ def run_full_topology_suite(
         slow_devices=slow_devices,
         fast_devices=fast_devices,
         deadline_ms=deadline_ms,
+        max_slice_ms=max_slice_ms,
+        slow_batch_size=slow_batch_size,
     )
 
     duort_sweep: List[Dict[str, Any]] = []
@@ -1055,6 +1070,7 @@ def run_full_topology_suite(
             fast_devices=fast_devices,
             duration_sec=duration_sec,
             deadline_ms=deadline_ms,
+            slow_batch_size=slow_batch_size,
         )
         baseline_sweep.append(r_b)
         if r_b["slo_met"]:
@@ -1071,12 +1087,13 @@ def run_full_topology_suite(
     )
     base_react_ms = _measure_reaction_baseline(
         dep_bf16, obs_a, obs_b, f_ref, act_zero_b, u_dir_b,
-        num_streams=probe_n, slow_devices=slow_devices, fast_devices=fast_devices, deadline_ms=deadline_ms,
+        num_streams=probe_n, slow_devices=slow_devices, fast_devices=fast_devices,
+        deadline_ms=deadline_ms, slow_batch_size=slow_batch_size,
     )
     cl_base = _measure_closed_loop_baseline(
         dep_bf16, obs_a, obs_b, f_ref, act_zero_b, u_dir_b,
         num_streams=probe_n, slow_devices=slow_devices, fast_devices=fast_devices,
-        episode_sec=4.0, deadline_ms=deadline_ms,
+        episode_sec=4.0, deadline_ms=deadline_ms, slow_batch_size=slow_batch_size,
     )
     gc.collect()
     torch.cuda.empty_cache()
@@ -1089,6 +1106,8 @@ def run_full_topology_suite(
         slow_devices=slow_devices,
         fast_devices=fast_devices,
         deadline_ms=deadline_ms,
+        max_slice_ms=max_slice_ms,
+        slow_batch_size=slow_batch_size,
     )
     if has_fp8:
         cos_fp8 = F.cosine_similarity(fp8_chunks[0].flatten(), ref_chunks[0].flatten(), dim=0).item()
@@ -1140,6 +1159,8 @@ def run_full_topology_suite(
         "slow_devices": slow_devices,
         "fast_devices": fast_devices,
         "deadline_ms": deadline_ms,
+        "max_slice_ms": max_slice_ms,
+        "slow_batch_size": slow_batch_size,
         "stage0_parity": parity,
         "workload1_traffic": {
             "duort_slo_goodput": duort_goodput,
@@ -1169,6 +1190,8 @@ def main() -> None:
     parser.add_argument("--streams", type=str, default="1,4,8,12,16,20,24,32,40,48")
     parser.add_argument("--duration-sec", type=float, default=4.0)
     parser.add_argument("--deadline-ms", type=float, default=25.0)
+    parser.add_argument("--max-slice-ms", type=float, default=2.0)
+    parser.add_argument("--slow-batch-size", type=int, default=4)
     parser.add_argument("--num-cameras", type=int, default=0, help="Override camera count (0 = checkpoint default)")
     parser.add_argument(
         "--embodiment-tag",
@@ -1192,15 +1215,16 @@ def main() -> None:
     if args.embodiment_id is not None:
         mkw["embodiment_id"] = args.embodiment_id
 
+    sched_kw = {"max_slice_ms": args.max_slice_ms, "slow_batch_size": args.slow_batch_size}
     if args.mode == "colocated":
         summary = run_full_topology_suite(
-            args.model, [[0]], [0], stream_counts, args.duration_sec, args.deadline_ms, mkw
+            args.model, [[0]], [0], stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
         )
     elif args.mode == "disaggregated":
         if torch.cuda.device_count() < 2:
             raise RuntimeError(f"--mode disaggregated requires >= 2 GPUs, found {torch.cuda.device_count()}")
         summary = run_full_topology_suite(
-            args.model, [[0]], [1], stream_counts, args.duration_sec, args.deadline_ms, mkw
+            args.model, [[0]], [1], stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
         )
     elif args.mode == "both":
         if torch.cuda.device_count() < 2:
@@ -1210,10 +1234,10 @@ def main() -> None:
             "gpu": torch.cuda.get_device_name(0),
             "gpu_count_visible": torch.cuda.device_count(),
             "colocated_1gpu": run_full_topology_suite(
-                args.model, [[0]], [0], stream_counts, args.duration_sec, args.deadline_ms, mkw
+                args.model, [[0]], [0], stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
             ),
             "disaggregated_2gpu": run_full_topology_suite(
-                args.model, [[0]], [1], stream_counts, args.duration_sec, args.deadline_ms, mkw
+                args.model, [[0]], [1], stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
             ),
         }
     elif args.mode == "four_gpu_matrix":
@@ -1232,13 +1256,13 @@ def main() -> None:
         }
         for key, s_devs, f_devs in topologies:
             summary[key] = run_full_topology_suite(
-                args.model, s_devs, f_devs, stream_counts, args.duration_sec, args.deadline_ms, mkw
+                args.model, s_devs, f_devs, stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
             )
     else:
         s_devs = parse_slow_devices(args.slow_devices)
         f_devs = parse_fast_devices(args.fast_devices)
         summary = run_full_topology_suite(
-            args.model, s_devs, f_devs, stream_counts, args.duration_sec, args.deadline_ms, mkw
+            args.model, s_devs, f_devs, stream_counts, args.duration_sec, args.deadline_ms, mkw, **sched_kw
         )
 
     out_path = pathlib.Path(args.out)

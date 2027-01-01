@@ -49,6 +49,15 @@ TimeAwareScheduler::TimeAwareScheduler(
   if (num_streams_ <= 0) {
     throw std::invalid_argument("num_streams must be positive");
   }
+  if (slow_batch_size_ <= 0) {
+    throw std::invalid_argument("slow_batch_size must be positive");
+  }
+  if (max_fast_batch_size_ <= 0) {
+    throw std::invalid_argument("max_fast_batch_size must be positive");
+  }
+  if (slow_frame_seq_len_ <= 0) {
+    throw std::invalid_argument("slow_frame_seq_len must be positive");
+  }
   if (std::isnan(max_slice_ms) || max_slice_ms <= 0.0) {
     throw std::invalid_argument("max_slice_ms must be > 0");
   }
@@ -573,7 +582,10 @@ int64_t TimeAwareScheduler::slow_exec_cuda_stream_raw(int32_t replica_idx, int32
   return reinterpret_cast<int64_t>(slow_replicas_[replica_idx]->stages[stage_idx]->exec_stream.stream());
 }
 
-void TimeAwareScheduler::begin_slow_slice_capture(int32_t replica_idx, int32_t stage_idx, int32_t /*slow_bucket*/) {
+void TimeAwareScheduler::begin_slow_slice_capture(int32_t replica_idx, int32_t stage_idx, int32_t slow_bucket) {
+  if (slow_bucket <= 0 || slow_bucket > slow_batch_size_) {
+    throw std::invalid_argument("slow_bucket out of [1, slow_batch_size] bounds");
+  }
   auto& stg = *slow_replicas_.at(replica_idx)->stages.at(stage_idx);
   c10::cuda::CUDAGuard sg(stg.device_id);
   c10::cuda::CUDAStreamGuard guard(stg.exec_stream);
@@ -583,6 +595,9 @@ void TimeAwareScheduler::begin_slow_slice_capture(int32_t replica_idx, int32_t s
 }
 
 void TimeAwareScheduler::end_slow_slice_capture(int32_t replica_idx, int32_t stage_idx, int32_t slow_bucket) {
+  if (slow_bucket <= 0 || slow_bucket > slow_batch_size_) {
+    throw std::invalid_argument("slow_bucket out of [1, slow_batch_size] bounds");
+  }
   auto& stg = *slow_replicas_.at(replica_idx)->stages.at(stage_idx);
   c10::cuda::CUDAGuard sg(stg.device_id);
   c10::cuda::CUDAStreamGuard guard(stg.exec_stream);
@@ -647,7 +662,10 @@ std::vector<double> TimeAwareScheduler::profile_slow_slices(
   return durations_ms;
 }
 
-void TimeAwareScheduler::begin_fast_bucket_capture(int32_t shard_idx, int32_t /*bucket_size*/) {
+void TimeAwareScheduler::begin_fast_bucket_capture(int32_t shard_idx, int32_t bucket_size) {
+  if (bucket_size <= 0 || bucket_size > max_fast_batch_size_) {
+    throw std::invalid_argument("bucket_size out of [1, max_fast_batch_size] bounds");
+  }
   auto& fs = *fast_shards_.at(shard_idx);
   c10::cuda::CUDAGuard fg(fs.device_id);
   c10::cuda::CUDAStreamGuard guard(fs.exec_stream);
@@ -657,6 +675,9 @@ void TimeAwareScheduler::begin_fast_bucket_capture(int32_t shard_idx, int32_t /*
 }
 
 double TimeAwareScheduler::end_fast_bucket_capture(int32_t shard_idx, int32_t bucket_size) {
+  if (bucket_size <= 0 || bucket_size > max_fast_batch_size_) {
+    throw std::invalid_argument("bucket_size out of [1, max_fast_batch_size] bounds");
+  }
   auto& fs = *fast_shards_.at(shard_idx);
   c10::cuda::CUDAGuard fg(fs.device_id);
   c10::cuda::CUDAStreamGuard guard(fs.exec_stream);
@@ -1785,6 +1806,7 @@ void TimeAwareScheduler::stop() {
   for (auto& fs : fast_shards_) {
     std::lock_guard<std::mutex> wlk(fs->remote_write_mu);
     c10::cuda::CUDAGuard fg(fs->device_id);
+    DUORT_SCHED_CUDA_CHECK(cudaStreamSynchronize(fs->exec_stream.stream()));
     DUORT_SCHED_CUDA_CHECK(cudaStreamSynchronize(fs->ingest_stream.stream()));
     DUORT_SCHED_CUDA_CHECK(cudaStreamSynchronize(fs->remote_write_stream.stream()));
   }

@@ -6,12 +6,16 @@ import argparse
 import gc
 import json
 import math
+import pathlib
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
-from .channel import Engine
+from .channel import Engine, _CLS_COMPILE_CACHE
 
 
 def _percentile(vals: List[float], q: float) -> float:
@@ -44,12 +48,17 @@ def run_single_sweep(
     fast_hz: float,
     deadline_ms: float,
     precision: str,
+    max_slice_ms: float = 2.0,
+    slow_batch_size: int = 4,
     slow_devices: Optional[List[int]],
     fast_devices: Optional[List[int]],
     embodiment_tag: Optional[str] = None,
     embodiment_id: Optional[int] = None,
 ) -> Dict[str, Any]:
+    _CLS_COMPILE_CACHE.clear()
+    torch._dynamo.reset()
     gc.collect()
+    torch.cuda.init()
     torch.cuda.empty_cache()
     for d in range(torch.cuda.device_count()):
         torch.cuda.reset_peak_memory_stats(d)
@@ -67,7 +76,8 @@ def run_single_sweep(
         slow_rate_hz=slow_hz,
         fast_rate_hz=fast_hz,
         deadline_ms=deadline_ms,
-        slow_batch_size=min(4, num_streams),
+        max_slice_ms=max_slice_ms,
+        slow_batch_size=min(slow_batch_size, num_streams),
         fast_precision=precision,
         prompt="pick up the object",
         model_kwargs=model_kw or None,
@@ -185,6 +195,18 @@ def add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--slow-hz", type=float, default=2.0, help="Slow camera update rate in Hz (default: 2.0)")
     parser.add_argument("--fast-hz", type=float, default=20.0, help="Fast chunk request rate in Hz (default: 20.0)")
     parser.add_argument("--deadline-ms", type=float, default=25.0, help="Fast batching deadline in ms (default: 25.0)")
+    parser.add_argument(
+        "--max-slice-ms",
+        type=float,
+        default=2.0,
+        help="Colocated Slow micro-slice budget in ms (default: 2.0)",
+    )
+    parser.add_argument(
+        "--slow-batch-size",
+        type=int,
+        default=4,
+        help="Max Slow VLM batch size per replica (default: 4)",
+    )
     parser.add_argument("--precision", choices=["auto", "bf16", "fp8"], default="auto", help="Fast head precision")
     parser.add_argument(
         "--embodiment-tag",
@@ -199,10 +221,14 @@ def add_bench_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run_from_args(args: argparse.Namespace) -> None:
+    if args.slow_batch_size < 1:
+        raise ValueError(f"--slow-batch-size must be >= 1, got {args.slow_batch_size}")
     if not torch.cuda.is_available():
         raise RuntimeError("duort bench requires at least one NVIDIA CUDA GPU")
 
     stream_list = _parse_int_list(args.streams)
+    if not stream_list or any(n < 1 for n in stream_list):
+        raise ValueError(f"--streams must contain positive integers, got {args.streams!r}")
     slow_devs = _parse_opt_devices(args.slow_devices)
     fast_devs = _parse_opt_devices(args.fast_devices)
 
@@ -221,21 +247,69 @@ def run_from_args(args: argparse.Namespace) -> None:
     )
 
     rows: List[Dict[str, Any]] = []
-    for n in stream_list:
-        row = run_single_sweep(
-            args.model,
-            n,
-            duration_s=args.duration,
-            slow_hz=args.slow_hz,
-            fast_hz=args.fast_hz,
-            deadline_ms=args.deadline_ms,
-            precision=prec,
-            slow_devices=slow_devs,
-            fast_devices=fast_devs,
-            embodiment_tag=args.embodiment_tag,
-            embodiment_id=args.embodiment_id,
+    if len(stream_list) == 1:
+        rows.append(
+            run_single_sweep(
+                args.model,
+                stream_list[0],
+                duration_s=args.duration,
+                slow_hz=args.slow_hz,
+                fast_hz=args.fast_hz,
+                deadline_ms=args.deadline_ms,
+                precision=prec,
+                max_slice_ms=args.max_slice_ms,
+                slow_batch_size=args.slow_batch_size,
+                slow_devices=slow_devs,
+                fast_devices=fast_devs,
+                embodiment_tag=args.embodiment_tag,
+                embodiment_id=args.embodiment_id,
+            )
         )
-        rows.append(row)
+    else:
+        for n in stream_list:
+            with tempfile.NamedTemporaryFile(prefix=f"duort_bench_n{n}_", suffix=".json", delete=False) as tf:
+                tmp_p = pathlib.Path(tf.name)
+            try:
+                pkg_root = str(pathlib.Path(__file__).resolve().parents[1])
+                cmd = [
+                    sys.executable,
+                    "-c",
+                    "import sys; r = sys.argv.pop(1); sys.path = [r] + [p for p in sys.path if p not in ('', r)]; from duort.bench import main; main()",
+                    pkg_root,
+                    "--model",
+                    args.model,
+                    "--streams",
+                    str(n),
+                    "--duration",
+                    str(args.duration),
+                    "--slow-hz",
+                    str(args.slow_hz),
+                    "--fast-hz",
+                    str(args.fast_hz),
+                    "--deadline-ms",
+                    str(args.deadline_ms),
+                    "--max-slice-ms",
+                    str(args.max_slice_ms),
+                    "--slow-batch-size",
+                    str(args.slow_batch_size),
+                    "--precision",
+                    prec,
+                    "--out-json",
+                    str(tmp_p),
+                ]
+                if args.slow_devices:
+                    cmd.extend(["--slow-devices", args.slow_devices])
+                if args.fast_devices:
+                    cmd.extend(["--fast-devices", args.fast_devices])
+                if args.embodiment_tag is not None:
+                    cmd.extend(["--embodiment-tag", args.embodiment_tag])
+                if args.embodiment_id is not None:
+                    cmd.extend(["--embodiment-id", str(args.embodiment_id)])
+                print(f"[duort bench] Running isolated sweep for streams={n}...", flush=True)
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, check=True)
+                rows.extend(json.loads(tmp_p.read_text(encoding="utf-8"))["results"])
+            finally:
+                tmp_p.unlink(missing_ok=True)
 
     print(
         "\n| Streams | Chunk Mean | Chunk P50 | Chunk P99 | Throughput | Underruns | Peak / Total VRAM |\n"
@@ -257,6 +331,8 @@ def run_from_args(args: argparse.Namespace) -> None:
             "slow_hz": args.slow_hz,
             "fast_hz": args.fast_hz,
             "deadline_ms": args.deadline_ms,
+            "max_slice_ms": args.max_slice_ms,
+            "slow_batch_size": args.slow_batch_size,
             "results": rows,
         }
         with open(args.out_json, "w", encoding="utf-8") as f:

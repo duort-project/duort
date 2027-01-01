@@ -781,10 +781,12 @@ class Engine:
           conditioning (defaults to ``deployment.rtc_conditioning_supported`` when loading a model), continuous vs.
           discrete-step trajectory sampling, and Slow-observation chunk time anchoring.
         """
-        if num_streams < 1:
-            raise ValueError(f"num_streams must be >= 1, got {num_streams}")
-        if num_tsc_readers < 1:
-            raise ValueError(f"num_tsc_readers must be >= 1, got {num_tsc_readers}")
+        if isinstance(num_streams, bool) or not isinstance(num_streams, int) or num_streams < 1:
+            raise ValueError(f"num_streams must be an int >= 1, got {num_streams!r}")
+        if isinstance(num_tsc_readers, bool) or not isinstance(num_tsc_readers, int) or num_tsc_readers < 1:
+            raise ValueError(f"num_tsc_readers must be an int >= 1, got {num_tsc_readers!r}")
+        if isinstance(slow_batch_size, bool) or not isinstance(slow_batch_size, int) or slow_batch_size < 1:
+            raise ValueError(f"slow_batch_size must be an int >= 1, got {slow_batch_size!r}")
         n_sources = int(model is not None) + int(deployment is not None) + int(slow is not None or fast is not None)
         if n_sources > 1:
             raise ValueError("Pass at most one of 'model=...', 'deployment=...', or '(slow=..., fast=...)'")
@@ -1030,6 +1032,14 @@ class Engine:
             raise ValueError("fast_obs_is_noise only applies to Fast stages (reads=...)")
         if publishes is not None and (math.isnan(max_slice_ms) or max_slice_ms <= 0.0):
             raise ValueError(f"max_slice_ms must be > 0, got {max_slice_ms}")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size must be an int >= 1, got {batch_size!r}")
+        if reads is not None:
+            if not buckets:
+                raise ValueError("fast_stage buckets must contain at least one positive bucket size")
+            for b in buckets:
+                if isinstance(b, bool) or not isinstance(b, int) or b < 1:
+                    raise ValueError(f"fast_stage buckets must contain ints >= 1, got {b!r}")
 
         def decorator(fn: Callable) -> Callable:
             if publishes is not None:
@@ -1076,6 +1086,8 @@ class Engine:
             raise ValueError("rate_hz must be positive")
         if math.isnan(max_slice_ms) or max_slice_ms <= 0.0:
             raise ValueError(f"max_slice_ms must be > 0, got {max_slice_ms}")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size must be an int >= 1, got {batch_size!r}")
         stage_tuple = tuple(stages)
         if not stage_tuple:
             raise ValueError("pipeline stages must be non-empty")
@@ -1837,6 +1849,8 @@ class Engine:
     def stop(self) -> None:
         if self.scheduler is not None:
             self.scheduler.stop()
+        for d in self.all_devices:
+            torch.cuda.synchronize(d)
         self._running = False
         _ACTIVE_ENGINES.discard(self)
 
