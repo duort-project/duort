@@ -1,0 +1,100 @@
+name: Publish Jetson ARM64 Container
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag suffix (e.g. orin-v0.2.0)"
+        required: true
+        default: "orin-v0.2.0"
+        type: string
+      update_floating_tag:
+        description: "Also update :orin-jp7.2 floating tag"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-and-push-jetson:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Reclaim unused runner disk space for CUDA 13 + PyTorch layers
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          UPDATE_FLOATING: ${{ inputs.update_floating_tag }}
+        run: |
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG_SUFFIX="${INPUT_TAG}"
+          elif [ -n "${RELEASE_TAG}" ]; then
+            TAG_SUFFIX="orin-${RELEASE_TAG}"
+          else
+            echo "Missing image tag input or release tag" >&2
+            exit 1
+          fi
+          if [ "${#TAG_SUFFIX}" -gt 128 ]; then
+            echo "OCI image tag exceeds 128 characters: ${TAG_SUFFIX}" >&2
+            exit 1
+          fi
+          case "${TAG_SUFFIX}" in
+            [A-Za-z0-9_]* )
+              ;;
+            * )
+              echo "Invalid OCI image tag leading character: ${TAG_SUFFIX}" >&2
+              exit 1
+              ;;
+          esac
+          case "${TAG_SUFFIX}" in
+            *[!A-Za-z0-9._-]*|"")
+              echo "Invalid image tag: ${TAG_SUFFIX}" >&2
+              exit 1
+              ;;
+          esac
+          REPO_LOWER="$(printf '%s/duort-jetson' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${TAG_SUFFIX}"
+            if { [ "${EVENT_NAME}" = "release" ] && [ "${IS_PRERELEASE}" != "true" ]; } || [ "${UPDATE_FLOATING}" = "true" ]; then
+              echo "${IMAGE}:orin-jp7.2"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push ARM64 Jetson Orin SM87 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.jetson
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0

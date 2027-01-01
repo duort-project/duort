@@ -1,0 +1,78 @@
+# Reproducible Jetson AGX Orin 64GB upstream-baseline & headless LIBERO evaluation image.
+# Layers official HuggingFace LeRobot (SmolVLA + OpenPI pi0.5), official NVIDIA Isaac-GR00T (N1.7),
+# and headless EGL MuJoCo LIBERO onto the DuoRT SM87 container while sharing the exact same
+# torch==2.9.1+cu130 CUDA 13 binary across all runtimes.
+ARG BASE_IMAGE=ghcr.io/duort-project/duort-jetson:orin-v0.2.0
+FROM ${BASE_IMAGE}
+
+ENV MUJOCO_GL=egl \
+    PYOPENGL_PLATFORM=egl
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake \
+        libegl1 \
+        libgl1 \
+        libgles2 \
+        libglfw3 \
+        libglib2.0-0 \
+        libosmesa6 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Isolated venv for official HuggingFace LeRobot v0.6.1 (SmolVLAPolicy, PI05Policy) + headless hf-libero
+RUN python3 -m venv /opt/lerobot-venv && \
+    for pkg in torch triton nvidia functorch; do \
+        for p in /opt/venv/lib/python3.12/site-packages/${pkg}*; do \
+            if [ -e "$p" ]; then ln -s "$p" /opt/lerobot-venv/lib/python3.12/site-packages/; fi; \
+        done; \
+    done && \
+    /opt/lerobot-venv/bin/pip install --upgrade pip "setuptools>=77,<85" wheel && \
+    /opt/lerobot-venv/bin/pip install --no-deps --index-url https://download.pytorch.org/whl/cu130 torchvision==0.24.1 && \
+    /opt/lerobot-venv/bin/pip install \
+        "lerobot[smolvla,pi]==0.6.1" \
+        "hf-libero>=0.1.5,<0.2.0" \
+        msgpack \
+        pyarrow \
+        websockets
+
+# 2. Isolated venv for official NVIDIA Isaac-GR00T (pinned commit 9c7e746b2cd37a810070a98ef41d290a07e806c2)
+RUN python3 -m venv /opt/groot-venv && \
+    for pkg in torch triton nvidia functorch; do \
+        for p in /opt/venv/lib/python3.12/site-packages/${pkg}*; do \
+            if [ -e "$p" ]; then ln -s "$p" /opt/groot-venv/lib/python3.12/site-packages/; fi; \
+        done; \
+    done && \
+    /opt/groot-venv/bin/pip install --upgrade pip "setuptools>=77,<85" wheel && \
+    /opt/groot-venv/bin/pip install --no-deps --index-url https://download.pytorch.org/whl/cu130 torchvision==0.24.1 && \
+    /opt/groot-venv/bin/pip install \
+        albumentations==1.4.18 \
+        click==8.1.8 \
+        diffusers==0.35.1 \
+        dm-tree==0.1.9 \
+        einops==0.8.1 \
+        gymnasium==1.2.2 \
+        "huggingface-hub>=0.34.0,<1.0" \
+        jsonlines==4.0.0 \
+        lmdb==1.7.5 \
+        msgpack==1.1.0 \
+        msgpack-numpy==0.4.8 \
+        numpy==1.26.4 \
+        omegaconf==2.3.0 \
+        opencv-python-headless==4.11.0.86 \
+        pandas==2.2.3 \
+        peft==0.17.1 \
+        pillow \
+        scipy==1.15.3 \
+        termcolor==3.2.0 \
+        transformers==4.57.3 \
+        tyro==0.9.17 && \
+    git init -q /opt/Isaac-GR00T && \
+    git -C /opt/Isaac-GR00T remote add origin https://github.com/NVIDIA/Isaac-GR00T.git && \
+    GIT_LFS_SKIP_SMUDGE=1 git -C /opt/Isaac-GR00T fetch --depth 1 origin 9c7e746b2cd37a810070a98ef41d290a07e806c2 && \
+    GIT_LFS_SKIP_SMUDGE=1 git -C /opt/Isaac-GR00T checkout --detach FETCH_HEAD && \
+    /opt/groot-venv/bin/pip install --no-deps -e /opt/Isaac-GR00T
+
+ENTRYPOINT []
+CMD ["/bin/bash"]

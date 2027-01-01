@@ -1,0 +1,39 @@
+# Reproducible Jetson AGX Orin 64GB (SM87, aarch64) image for JetPack 7.2.x / Jetson Linux R39 (CUDA 13.x)
+FROM nvidia/cuda:13.0.3-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    TORCH_CUDA_ARCH_LIST="8.7"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        git \
+        ninja-build \
+        python3 \
+        python3-dev \
+        python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/venv
+
+RUN pip install --upgrade pip "setuptools>=77" wheel && \
+    pip install --index-url https://download.pytorch.org/whl/cu130 \
+        torch==2.9.1
+
+WORKDIR /tmp/duort-src
+COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE ./
+COPY csrc ./csrc
+COPY duort ./duort
+
+# Include huggingface_hub, pillow, and pyarrow so real-LIBERO dataset verification runs out of the box
+RUN pip install --no-build-isolation ".[all]" huggingface_hub pillow pyarrow && \
+    rm -rf /tmp/duort-src
+
+WORKDIR /workspace
+EXPOSE 8000
+ENTRYPOINT ["duort"]
+CMD ["serve", "--help"]

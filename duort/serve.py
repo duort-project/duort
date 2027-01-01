@@ -39,7 +39,7 @@ def _require_serve_deps():
     return msgpack, np, websockets, ws_server, ws_frames
 
 
-def _make_msgpack_codec(msgpack, np):
+def make_msgpack_codec(msgpack, np):
     def _pack_array(obj: Any) -> Any:
         if isinstance(obj, (np.ndarray, np.generic)) and obj.dtype.kind in ("V", "O", "c"):
             raise ValueError(f"Unsupported numpy dtype in msgpack payload: {obj.dtype}")
@@ -286,7 +286,7 @@ class DuoRTPolicyServer:
 
     async def run(self) -> None:
         msgpack, np, websockets, ws_server, ws_frames = _require_serve_deps()
-        packer_cls, unpackb = _make_msgpack_codec(msgpack, np)
+        packer_cls, unpackb = make_msgpack_codec(msgpack, np)
 
         def _health_check(connection, request):
             if request.path == "/healthz":
@@ -394,6 +394,12 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Colocated Slow micro-slice budget in ms (defaults to 2.0 in async mode, inf in sync mode)",
     )
+    parser.add_argument(
+        "--slow-batch-size",
+        type=int,
+        default=4,
+        help="Max Slow VLM batch size per replica (default: 4)",
+    )
     parser.add_argument("--chunk-size", type=int, default=None, help="Optional override for denoised chunk length")
     parser.add_argument("--action-horizon", type=int, default=None, help="Optional output action chunk length slice")
     parser.add_argument("--num-cameras", type=int, default=None, help="Optional override for active camera count")
@@ -427,6 +433,10 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run_from_args(args: argparse.Namespace) -> None:
+    if args.streams < 1:
+        raise ValueError(f"--streams must be >= 1, got {args.streams}")
+    if args.slow_batch_size < 1:
+        raise ValueError(f"--slow-batch-size must be >= 1, got {args.slow_batch_size}")
     if not torch.cuda.is_available():
         raise RuntimeError("duort serve requires at least one NVIDIA CUDA GPU")
     _require_serve_deps()
@@ -482,7 +492,7 @@ def run_from_args(args: argparse.Namespace) -> None:
         fast_rate_hz=args.fast_hz,
         deadline_ms=args.deadline_ms,
         max_slice_ms=eff_max_slice_ms,
-        slow_batch_size=min(4, args.streams),
+        slow_batch_size=min(args.slow_batch_size, args.streams),
         fast_precision=prec,
         rtc_inpaint=False,
         prompt=DEFAULT_SERVER_PROMPT,
