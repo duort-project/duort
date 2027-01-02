@@ -128,6 +128,7 @@ class DuoRTPolicyServer:
         self._stream_locks = [threading.Lock() for _ in range(n)]
         self._last_prompt: List[str] = [default_prompt] * n
         self._needs_slow_sync: List[bool] = [True] * n
+        self._needs_episode_reset: List[bool] = [False] * n
 
     def _new_conn_id(self) -> int:
         with self._pool_lock:
@@ -154,6 +155,7 @@ class DuoRTPolicyServer:
             self.engine.set_prompt(self.default_prompt, stream_id=stream_id)
             self._last_prompt[stream_id] = self.default_prompt
         self._needs_slow_sync[stream_id] = True
+        self._needs_episode_reset[stream_id] = True
 
     def _acquire_for_conn(self, conn_id: int) -> int:
         now = time.monotonic()
@@ -257,15 +259,22 @@ class DuoRTPolicyServer:
 
             will_push_slow = eff_wait_slow or (proc.slow_obs is not None and self.engine.should_refresh_slow(sid))
             slow_takes_state = self._slow_accepts_state(sid)
-            if will_push_slow and slow_takes_state and proc.norm_state is not None:
-                self.engine.set_prompt(eff_prompt, state=proc.norm_state, stream_id=sid)
-                self._last_prompt[sid] = eff_prompt
-            elif reset_req and proc.norm_state is None and slow_takes_state:
-                reset_kw = {"state": torch.zeros(1, dtype=torch.float32)} if self._slow_has_slot_state(sid) else {}
-                self.engine.set_prompt(eff_prompt, stream_id=sid, **reset_kw)
-                self._last_prompt[sid] = eff_prompt
-            elif prompt_changed:
-                self.engine.set_prompt(eff_prompt, stream_id=sid)
+            # Cold streams need a camera sync but can use the pre-packed default prompt.
+            reset_episode = False
+            if reset_req or self._needs_episode_reset[sid]:
+                stg0 = self.engine._slow_stage0_for_stream(sid)
+                reset_episode = stg0 is not None and stg0.accepts_episode_reset
+            update_state = slow_takes_state and (reset_req or (will_push_slow and proc.norm_state is not None))
+            needs_prompt = prompt_changed or reset_episode or update_state
+            if needs_prompt:
+                prompt_kw: Dict[str, Any] = {}
+                if reset_episode:
+                    prompt_kw["reset_episode"] = True
+                if update_state and proc.norm_state is not None:
+                    prompt_kw["state"] = proc.norm_state
+                elif reset_req and self._slow_has_slot_state(sid):
+                    prompt_kw["state"] = torch.zeros(1, dtype=torch.float32)
+                self.engine.set_prompt(eff_prompt, stream_id=sid, **prompt_kw)
                 self._last_prompt[sid] = eff_prompt
 
             chunk = self.engine.infer_chunk(
@@ -276,6 +285,7 @@ class DuoRTPolicyServer:
                 cpu=True,
             )
             self._needs_slow_sync[sid] = False
+            self._needs_episode_reset[sid] = False
 
         actions_t = self.processor.postprocess_actions(
             chunk,

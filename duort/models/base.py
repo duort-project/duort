@@ -234,6 +234,7 @@ class SlowBackbone(nn.Module):
 
     channel: TemporalChannel
     obs_shape: Tuple[int, ...]
+    accepts_episode_reset: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -252,9 +253,9 @@ class SlowBackbone(nn.Module):
         if orig_set_prompt is None or getattr(orig_set_prompt, "_duort_prompt_tracked", False):
             return
         sig = inspect.signature(orig_set_prompt)
-        cls._set_prompt_accepts_stream_id = "stream_id" in sig.parameters or any(  # type: ignore[attr-defined]
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        cls.accepts_episode_reset = "reset_episode" in sig.parameters or accepts_kwargs
+        cls._set_prompt_accepts_stream_id = "stream_id" in sig.parameters or accepts_kwargs  # type: ignore[attr-defined]
 
         @functools.wraps(orig_set_prompt)
         def _wrapped_set_prompt(self: "SlowBackbone", *args: Any, **kw: Any) -> Any:
