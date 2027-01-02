@@ -252,6 +252,7 @@ class SlowBackbone(nn.Module):
         if orig_set_prompt is None or getattr(orig_set_prompt, "_duort_prompt_tracked", False):
             return
         sig = inspect.signature(orig_set_prompt)
+        cls._set_prompt_accepts_reset_episode = "reset_episode" in sig.parameters  # type: ignore[attr-defined]
         cls._set_prompt_accepts_stream_id = "stream_id" in sig.parameters or any(  # type: ignore[attr-defined]
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
